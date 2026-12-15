@@ -1,10 +1,10 @@
-
+ 
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pepper Scanner</title>
+<title>Pepper Scanner V4</title>
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
 body {
@@ -19,35 +19,40 @@ body {
   margin: auto;
 }
 #result {
-  padding: 20px;
-  font-size: 28px;
+  padding: 18px;
+  font-size: 26px;
   font-weight: bold;
   overflow-wrap: anywhere;
 }
-button {
-  padding: 15px;
-  font-size: 20px;
-  margin: 8px;
-}
 #count {
-  font-size: 24px;
+  font-size: 26px;
   font-weight: bold;
+  padding: 10px;
+}
+#period, #clock {
+  font-size: 20px;
+  padding: 5px;
+}
+button {
   padding: 12px;
+  font-size: 18px;
+  margin: 6px;
 }
 </style>
 </head>
 <body>
 
 <h2>OREN FARM</h2>
-<h3>Pepper Scanner - TEST V3</h3>
+<h3>Pepper Scanner - TEST V4</h3>
 
 <div id="reader"></div>
 <div id="result">Ready to scan</div>
 <div id="count">Crates: 0</div>
 <div id="period"></div>
+<div id="clock"></div>
 
-<button id="start" onclick="startCamera()">
-Open Camera
+<button id="start" onclick="restartCamera()">
+Restart Camera
 </button>
 
 <button id="sound" onclick="enableSound()">
@@ -55,17 +60,17 @@ Enable Sound
 </button>
 
 <script>
-const scanner = new Html5Qrcode("reader");
+let scanner;
 const result = document.getElementById("result");
-const button = document.getElementById("start");
 
-let starting = false;
+let busy = false;
 let running = false;
 let audio;
 let lastCode = "";
 let lastTime = 0;
+let interrupted = false;
 
-function periodKey() {
+function periodKey(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Jerusalem",
     year: "numeric",
@@ -73,24 +78,32 @@ function periodKey() {
     day: "2-digit",
     hour: "2-digit",
     hourCycle: "h23"
-  }).formatToParts(new Date());
+  }).formatToParts(date);
 
   const p = Object.fromEntries(
     parts.map(x => [x.type, x.value])
   );
 
   const shift = Number(p.hour) < 13 ? "AM" : "PM";
+
   return p.year + "-" + p.month + "-" + p.day + "-" + shift;
 }
 
-function storageKey() {
-  return "pepper-test-v3-" + periodKey();
+function storageKey(period = periodKey()) {
+  return "pepper-test-v3-" + period;
 }
 
-function getCodes() {
+function getCodes(period = periodKey()) {
   return JSON.parse(
-    localStorage.getItem(storageKey()) || "[]"
+    localStorage.getItem(storageKey(period)) || "[]"
   );
+}
+
+function timeText(date = new Date()) {
+  return date.toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Jerusalem",
+    hour12: false
+  });
 }
 
 function updateCount() {
@@ -99,15 +112,21 @@ function updateCount() {
 
   document.getElementById("period").textContent =
     periodKey();
+
+  document.getElementById("clock").textContent =
+    timeText();
 }
 
 async function enableSound() {
   try {
     const Audio = window.AudioContext ||
                   window.webkitAudioContext;
+
     if (!audio) audio = new Audio();
+
     await audio.resume();
     beep(false);
+
     document.getElementById("sound").hidden = true;
   } catch(e) {
     result.textContent = "Sound unavailable";
@@ -132,65 +151,93 @@ function beep(duplicate) {
   );
 }
 
+function showResult(message, color) {
+  result.textContent = message;
+  result.style.background = color;
+  result.style.color = "white";
+}
+
 function onScan(text) {
   const now = Date.now();
-  text = text.trim();
+  const date = new Date(now);
+  const period = periodKey(date);
 
+  text = text.trim();
   if (!text) return;
 
-  if (text === lastCode && now-lastTime < 1800) {
+  const scanKey = period + "|" + text;
+
+  if (scanKey === lastCode && now - lastTime < 1800) {
     lastTime = now;
     return;
   }
 
-  lastCode = text;
+  lastCode = scanKey;
   lastTime = now;
 
   try {
-    const codes = getCodes();
+    const codes = getCodes(period);
 
     if (codes.includes(text)) {
-      result.textContent = "DUPLICATE: " + text;
-      result.style.background = "#c62828";
-      result.style.color = "white";
+      showResult(
+        "DUPLICATE: " + text + " | " + timeText(date),
+        "#c62828"
+      );
       beep(true);
       return;
     }
 
     codes.push(text);
+
     localStorage.setItem(
-      storageKey(), JSON.stringify(codes)
+      storageKey(period),
+      JSON.stringify(codes)
     );
 
-  result.textContent = "SCAN OK: " + text + " | " + new Date(now).toLocaleTimeString("en-GB", {timeZone: "Asia/Jerusalem"});
-    result.style.background = "#15803d";
-    result.style.color = "white";
+    showResult(
+      "SCAN OK: " + text + " | " + timeText(date),
+      "#15803d"
+    );
 
     beep(false);
     updateCount();
 
   } catch(e) {
-    result.textContent = "Storage error";
-    result.style.background = "#c62828";
-    result.style.color = "white";
+    showResult("Storage error", "#c62828");
   }
 }
 
-async function startCamera() {
-  if (starting || running) return;
+async function restartCamera() {
+  if (busy) return;
 
-  starting = true;
-  button.hidden = true;
+  busy = true;
 
   try {
+    if (scanner && running) {
+      await scanner.stop();
+      running = false;
+    }
+
+    if (scanner) scanner.clear();
+
+    scanner = new Html5Qrcode("reader", {
+      formatsToSupport: [
+        Html5QrcodeSupportedFormats.QR_CODE
+      ]
+    });
+
     await scanner.start(
       { facingMode: "environment" },
       {
-        fps: 10,
+        fps: 15,
         qrbox: function(w,h) {
           const size =
-            Math.floor(Math.min(w,h)*0.7);
-          return {width:size,height:size};
+            Math.floor(Math.min(w,h)*0.8);
+
+          return {
+            width: size,
+            height: size
+          };
         }
       },
       onScan,
@@ -199,26 +246,38 @@ async function startCamera() {
 
     running = true;
 
-  } catch(error) {
-    result.textContent = "Press Open Camera";
-    button.hidden = false;
+    showResult("Ready to scan", "#444444");
+
+  } catch(e) {
+    showResult("Press Restart Camera", "#c62828");
   } finally {
-    starting = false;
+    busy = false;
   }
 }
 
+document.addEventListener("visibilitychange", function() {
+  if (document.hidden) {
+    interrupted = true;
+  } else if (interrupted) {
+    interrupted = false;
+    restartCamera();
+  }
+});
+
 window.addEventListener("load", function() {
-  startCamera();
+  restartCamera();
   try {
     updateCount();
   } catch(e) {
-    result.textContent = "Storage unavailable";
+    showResult("Storage unavailable", "#c62828");
   }
 });
 
 setInterval(function() {
-  try { updateCount(); } catch(e) {}
-}, 5000);
+  try {
+    updateCount();
+  } catch(e) {}
+}, 1000);
 </script>
 
 </body>
