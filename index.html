@@ -1,4 +1,5 @@
- <!DOCTYPE html>
+
+<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
@@ -25,21 +26,32 @@ body {
 }
 button {
   padding: 15px;
-  font-size: 22px;
-  margin: 10px;
+  font-size: 20px;
+  margin: 8px;
+}
+#count {
+  font-size: 24px;
+  font-weight: bold;
+  padding: 12px;
 }
 </style>
 </head>
 <body>
 
 <h2>OREN FARM</h2>
-<h3>Pepper Scanner - TEST</h3>
+<h3>Pepper Scanner - TEST V3</h3>
 
 <div id="reader"></div>
 <div id="result">Ready to scan</div>
+<div id="count">Crates: 0</div>
+<div id="period"></div>
 
 <button id="start" onclick="startCamera()">
 Open Camera
+</button>
+
+<button id="sound" onclick="enableSound()">
+Enable Sound
 </button>
 
 <script>
@@ -49,11 +61,124 @@ const button = document.getElementById("start");
 
 let starting = false;
 let running = false;
+let audio;
 let lastCode = "";
 let lastTime = 0;
 
+function periodKey() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jerusalem",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(new Date());
+
+  const p = Object.fromEntries(
+    parts.map(x => [x.type, x.value])
+  );
+
+  const shift = Number(p.hour) < 13 ? "AM" : "PM";
+  return p.year + "-" + p.month + "-" + p.day + "-" + shift;
+}
+
+function storageKey() {
+  return "pepper-test-v3-" + periodKey();
+}
+
+function getCodes() {
+  return JSON.parse(
+    localStorage.getItem(storageKey()) || "[]"
+  );
+}
+
+function updateCount() {
+  document.getElementById("count").textContent =
+    "Crates: " + getCodes().length;
+
+  document.getElementById("period").textContent =
+    periodKey();
+}
+
+async function enableSound() {
+  try {
+    const Audio = window.AudioContext ||
+                  window.webkitAudioContext;
+    if (!audio) audio = new Audio();
+    await audio.resume();
+    beep(false);
+    document.getElementById("sound").hidden = true;
+  } catch(e) {
+    result.textContent = "Sound unavailable";
+  }
+}
+
+function beep(duplicate) {
+  if (!audio || audio.state !== "running") return;
+
+  const oscillator = audio.createOscillator();
+  const gain = audio.createGain();
+
+  oscillator.connect(gain);
+  gain.connect(audio.destination);
+
+  oscillator.frequency.value = duplicate ? 300 : 1200;
+  gain.gain.value = 0.15;
+
+  oscillator.start();
+  oscillator.stop(
+    audio.currentTime + (duplicate ? 0.45 : 0.15)
+  );
+}
+
+function onScan(text) {
+  const now = Date.now();
+  text = text.trim();
+
+  if (!text) return;
+
+  if (text === lastCode && now-lastTime < 1800) {
+    lastTime = now;
+    return;
+  }
+
+  lastCode = text;
+  lastTime = now;
+
+  try {
+    const codes = getCodes();
+
+    if (codes.includes(text)) {
+      result.textContent = "DUPLICATE: " + text;
+      result.style.background = "#c62828";
+      result.style.color = "white";
+      beep(true);
+      return;
+    }
+
+    codes.push(text);
+    localStorage.setItem(
+      storageKey(), JSON.stringify(codes)
+    );
+
+    result.textContent = "SCAN OK: " + text;
+    result.style.background = "#15803d";
+    result.style.color = "white";
+
+    beep(false);
+    updateCount();
+
+  } catch(e) {
+    result.textContent = "Storage error";
+    result.style.background = "#c62828";
+    result.style.color = "white";
+  }
+}
+
 async function startCamera() {
   if (starting || running) return;
+
   starting = true;
   button.hidden = true;
 
@@ -62,30 +187,19 @@ async function startCamera() {
       { facingMode: "environment" },
       {
         fps: 10,
-        qrbox: function(w, h) {
-          const size = Math.floor(Math.min(w,h)*0.7);
+        qrbox: function(w,h) {
+          const size =
+            Math.floor(Math.min(w,h)*0.7);
           return {width:size,height:size};
         }
       },
-      function(text) {
-        const now = Date.now();
-        if (text === lastCode && now-lastTime < 3000) {
-          return;
-        }
-        lastCode = text;
-        lastTime = now;
-        result.textContent = "Scanned: " + text;
-        result.style.background = "#15803d";
-        result.style.color = "white";
-        if (navigator.vibrate) {
-          navigator.vibrate(150);
-        }
-      },
+      onScan,
       function() {}
     );
+
     running = true;
-    result.textContent = "Ready to scan";
-  } catch (error) {
+
+  } catch(error) {
     result.textContent = "Press Open Camera";
     button.hidden = false;
   } finally {
@@ -93,7 +207,18 @@ async function startCamera() {
   }
 }
 
-window.addEventListener("load", startCamera);
+window.addEventListener("load", function() {
+  startCamera();
+  try {
+    updateCount();
+  } catch(e) {
+    result.textContent = "Storage unavailable";
+  }
+});
+
+setInterval(function() {
+  try { updateCount(); } catch(e) {}
+}, 5000);
 </script>
 
 </body>
