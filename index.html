@@ -162,7 +162,7 @@ function onScan(text) {
       storageKey(), JSON.stringify(codes)
     );
 
-    result.textContent = "SCAN OK: " + text;
+  result.textContent = "SCAN OK: " + text + " | " + new Date(now).toLocaleTimeString("en-GB", {timeZone: "Asia/Jerusalem"});
     result.style.background = "#15803d";
     result.style.color = "white";
 
