@@ -1,10 +1,9 @@
- 
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pepper Scanner V4</title>
+<title>Pepper Scanner V5</title>
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
 body {
@@ -23,13 +22,15 @@ body {
   font-size: 26px;
   font-weight: bold;
   overflow-wrap: anywhere;
+  border: 4px solid transparent;
+  border-radius: 8px;
 }
 #count {
   font-size: 26px;
   font-weight: bold;
   padding: 10px;
 }
-#period, #clock {
+#period, #clock, #employee {
   font-size: 20px;
   padding: 5px;
 }
@@ -38,37 +39,49 @@ button {
   font-size: 18px;
   margin: 6px;
 }
+@keyframes redFlash {
+  0%, 100% { border-color: #ff1744; }
+  50% { border-color: white; }
+}
+.duplicate { animation: redFlash 0.24s 3; }
 </style>
 </head>
 <body>
 
 <h2>OREN FARM</h2>
-<h3>Pepper Scanner - TEST V4</h3>
-
+<h3>Pepper Scanner - V5</h3>
+<div id="employee"></div>
 <div id="reader"></div>
-<div id="result">Ready to scan</div>
-<div id="count">Crates: 0</div>
+<div id="result" role="status" aria-live="polite">Starting...</div>
+<div id="count">Crates today: --</div>
 <div id="period"></div>
 <div id="clock"></div>
 
-<button id="start" onclick="restartCamera()">
-Restart Camera
-</button>
-
-<button id="sound" onclick="enableSound()">
-Enable Sound
-</button>
+<button id="start" onclick="restartCamera()">Restart Camera</button>
+<button id="sound" onclick="enableSound()">Enable Sound</button>
+<button id="retry" onclick="retryLastScan()" hidden>Retry last scan</button>
 
 <script>
-let scanner;
-const result = document.getElementById("result");
+const API_URL = "https://script.google.com/macros/s/AKfycbyfEveSeMqGHOmrLvf3M_RRerWTD5LoL6FOAoVwtWt8mqYN6kSAfQOWsa1GkwUdRF6a/exec";
+const emp = (new URLSearchParams(location.search).get("emp") || "").trim();
 
+const result = document.getElementById("result");
+const retryButton = document.getElementById("retry");
+document.getElementById("employee").textContent =
+  emp ? "Employee: " + emp : "Employee: missing";
+
+let scanner;
 let busy = false;
 let running = false;
+let sending = false;
 let audio;
 let lastCode = "";
 let lastTime = 0;
 let interrupted = false;
+let retryScan = null;
+let confirmedCount = null;
+let confirmedDay = "";
+let countFromCache = false;
 
 function periodKey(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -80,23 +93,14 @@ function periodKey(date = new Date()) {
     hourCycle: "h23"
   }).formatToParts(date);
 
-  const p = Object.fromEntries(
-    parts.map(x => [x.type, x.value])
-  );
-
+  const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
   const shift = Number(p.hour) < 13 ? "AM" : "PM";
 
   return p.year + "-" + p.month + "-" + p.day + "-" + shift;
 }
 
-function storageKey(period = periodKey()) {
-  return "pepper-test-v3-" + period;
-}
-
-function getCodes(period = periodKey()) {
-  return JSON.parse(
-    localStorage.getItem(storageKey(period)) || "[]"
-  );
+function dayKey(date = new Date()) {
+  return periodKey(date).slice(0, 10);
 }
 
 function timeText(date = new Date()) {
@@ -106,67 +110,172 @@ function timeText(date = new Date()) {
   });
 }
 
+function countStorageKey(day) {
+  return "pepper-v5-confirmed-count:" + emp + ":" + day;
+}
+
 function updateCount() {
+  const day = dayKey();
+
+  if (confirmedDay !== day) {
+    confirmedDay = day;
+    confirmedCount = null;
+    countFromCache = false;
+
+    // This caches only the last count confirmed by Google Sheets.
+    // It does not record scans and cannot authorize a scan.
+    if (emp) {
+      try {
+        const saved = localStorage.getItem(countStorageKey(day));
+        const n = Number(saved);
+        if (saved !== null && saved !== "" &&
+            Number.isInteger(n) && n >= 0) {
+          confirmedCount = n;
+          countFromCache = true;
+        }
+      } catch (e) {}
+    }
+  }
+
   document.getElementById("count").textContent =
-    "Crates: " + getCodes().length;
+    "Crates today: " + (confirmedCount === null ? "--" : confirmedCount) +
+    (countFromCache ? " (last confirmed)" : "");
 
-  document.getElementById("period").textContent =
-    periodKey();
+  document.getElementById("period").textContent = periodKey();
+  document.getElementById("clock").textContent = timeText();
+}
 
-  document.getElementById("clock").textContent =
-    timeText();
+function setConfirmedCount(value, day) {
+  if (!Number.isInteger(value) || value < 0 || day !== dayKey()) return;
+  confirmedDay = day;
+  confirmedCount = value;
+  countFromCache = false;
+  try {
+    localStorage.setItem(countStorageKey(day), String(value));
+  } catch (e) {}
+  updateCount();
 }
 
 async function enableSound() {
   try {
-    const Audio = window.AudioContext ||
-                  window.webkitAudioContext;
-
+    const Audio = window.AudioContext || window.webkitAudioContext;
     if (!audio) audio = new Audio();
-
     await audio.resume();
     beep(false);
-
     document.getElementById("sound").hidden = true;
-  } catch(e) {
-    result.textContent = "Sound unavailable";
+  } catch (e) {
+    showResult("Sound unavailable", "#c62828");
   }
 }
 
 function beep(duplicate) {
   if (!audio || audio.state !== "running") return;
-
-  const oscillator = audio.createOscillator();
-  const gain = audio.createGain();
-
-  oscillator.connect(gain);
-  gain.connect(audio.destination);
-
-  oscillator.frequency.value = duplicate ? 300 : 1200;
-  gain.gain.value = 0.15;
-
-  oscillator.start();
-  oscillator.stop(
-    audio.currentTime + (duplicate ? 0.45 : 0.15)
-  );
+  try {
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    oscillator.connect(gain);
+    gain.connect(audio.destination);
+    oscillator.frequency.value = duplicate ? 300 : 1200;
+    gain.gain.value = 0.15;
+    oscillator.start();
+    oscillator.stop(audio.currentTime + (duplicate ? 0.45 : 0.15));
+  } catch (e) {}
 }
 
-function showResult(message, color) {
+function showResult(message, color, duplicate = false) {
+  result.classList.remove("duplicate");
   result.textContent = message;
   result.style.background = color;
   result.style.color = "white";
+  if (duplicate) {
+    void result.offsetWidth;
+    result.classList.add("duplicate");
+  }
+}
+
+async function sendScan(box, scanPeriod) {
+  if (sending || !emp) return;
+
+  sending = true;
+  retryScan = null;
+  retryButton.hidden = true;
+  showResult("SENDING: " + box, "#a16207");
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 35000);
+
+  try {
+    // Apps Script doPost reads JSON from e.postData.contents.
+    // text/plain avoids an unnecessary CORS preflight.
+    const response = await fetch(API_URL, {
+      method: "POST",
+      mode: "cors",
+      credentials: "omit",
+      redirect: "follow",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      body: JSON.stringify({ emp: emp, box: box }),
+      signal: controller.signal
+    });
+
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+
+    if (!data || typeof data.ok !== "boolean") {
+      throw new Error("Invalid server response");
+    }
+
+    // Today's count comes from Raw, not from local barcode history.
+    setConfirmedCount(data.countToday, scanPeriod.slice(0, 10));
+
+    if (data.ok === true) {
+      // Green is shown ONLY after Google returns an explicit success.
+      showResult("SCAN OK: " + box + " | " + timeText(), "#15803d");
+      beep(false);
+    } else if (data.dup === true) {
+      showResult("DUPLICATE: " + box + " | " + timeText(), "#c62828", true);
+      beep(true);
+    } else {
+      showResult("NOT SAVED: " + box +
+        (data.msg ? " | " + String(data.msg) : ""), "#c62828");
+      beep(true);
+    }
+
+  } catch (e) {
+    // The server might have saved the row even if the response was lost.
+    // Do not show success or increase the count on an uncertain response.
+    console.error("Scan not confirmed", e);
+    retryScan = { box: box, period: scanPeriod };
+    retryButton.hidden = false;
+    showResult("SAVE NOT CONFIRMED: " + box + " | Retry or check Raw", "#c62828");
+    beep(true);
+  } finally {
+    clearTimeout(timeout);
+    sending = false;
+  }
+}
+
+async function retryLastScan() {
+  if (sending || !retryScan) return;
+  if (retryScan.period !== periodKey()) {
+    showResult("Picking period changed. Check Raw with manager.", "#c62828");
+    retryScan = null;
+    retryButton.hidden = true;
+    return;
+  }
+  await sendScan(retryScan.box, retryScan.period);
 }
 
 function onScan(text) {
+  if (!emp || sending) return;
+
   const now = Date.now();
   const date = new Date(now);
   const period = periodKey(date);
 
-  text = text.trim();
+  text = String(text).trim();
   if (!text) return;
 
   const scanKey = period + "|" + text;
-
   if (scanKey === lastCode && now - lastTime < 1800) {
     lastTime = now;
     return;
@@ -175,39 +284,28 @@ function onScan(text) {
   lastCode = scanKey;
   lastTime = now;
 
-  try {
-    const codes = getCodes(period);
-
-    if (codes.includes(text)) {
-      showResult(
-        "DUPLICATE: " + text + " | " + timeText(date),
-        "#c62828"
-      );
-      beep(true);
-      return;
-    }
-
-    codes.push(text);
-
-    localStorage.setItem(
-      storageKey(period),
-      JSON.stringify(codes)
-    );
-
-    showResult(
-      "SCAN OK: " + text + " | " + timeText(date),
-      "#15803d"
-    );
-
-    beep(false);
-    updateCount();
-
-  } catch(e) {
-    showResult("Storage error", "#c62828");
+  // Match the existing Raw server's four-digit validation.
+  if (!/^\d{4}$/.test(text)) {
+    showResult("INVALID QR: " + text + " | 4 digits required", "#c62828");
+    beep(true);
+    return;
   }
+
+  // If the last network result is uncertain, resolve it before another crate.
+  if (retryScan) {
+    showResult("CHECK LAST SCAN: " + retryScan.box + " | Press Retry", "#c62828");
+    return;
+  }
+
+  // All duplicate decisions are made by the central server.
+  sendScan(text, period);
 }
 
 async function restartCamera() {
+  if (!emp) {
+    showResult("Open your personal employee link (?emp=...)", "#c62828");
+    return;
+  }
   if (busy) return;
 
   busy = true;
@@ -231,13 +329,8 @@ async function restartCamera() {
       {
         fps: 15,
         qrbox: function(w,h) {
-          const size =
-            Math.floor(Math.min(w,h)*0.8);
-
-          return {
-            width: size,
-            height: size
-          };
+          const size = Math.floor(Math.min(w,h)*0.8);
+          return { width: size, height: size };
         }
       },
       onScan,
@@ -245,11 +338,14 @@ async function restartCamera() {
     );
 
     running = true;
+    if (!sending && !retryScan) {
+      showResult("Ready to scan", "#444444");
+    }
 
-    showResult("Ready to scan", "#444444");
-
-  } catch(e) {
-    showResult("Press Restart Camera", "#c62828");
+  } catch (e) {
+    if (!sending && !retryScan) {
+      showResult("Press Restart Camera", "#c62828");
+    }
   } finally {
     busy = false;
   }
@@ -265,19 +361,11 @@ document.addEventListener("visibilitychange", function() {
 });
 
 window.addEventListener("load", function() {
+  updateCount();
   restartCamera();
-  try {
-    updateCount();
-  } catch(e) {
-    showResult("Storage unavailable", "#c62828");
-  }
 });
 
-setInterval(function() {
-  try {
-    updateCount();
-  } catch(e) {}
-}, 1000);
+setInterval(updateCount, 1000);
 </script>
 
 </body>
